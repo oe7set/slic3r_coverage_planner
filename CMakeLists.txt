@@ -25,13 +25,14 @@ ExternalProject_Add(
         ${EP_SLIC3R}
 
         PREFIX ${EP_SLIC3R}
-        GIT_REPOSITORY https://github.com/ClemensElflein/Slic3r
-        GIT_TAG 026c1380e0ad12176dd2fc8cdf8f6f181deeb071
+        GIT_REPOSITORY https://github.com/oe7set/Slic3r
+        GIT_TAG 63dda76b6c3f73553870e2e17beebff553c8b3ba
         GIT_SHALLOW OFF
 
         BUILD_ALWAYS OFF
 
         INSTALL_COMMAND cmake -E echo "Skipping install step."
+        UPDATE_COMMAND ""
 
         CMAKE_CACHE_ARGS
         SOURCE_SUBDIR src

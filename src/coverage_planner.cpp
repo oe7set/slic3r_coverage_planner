@@ -10,6 +10,7 @@
 #include "Polyline.hpp"
 #include "Fill/FillRectilinear.hpp"
 #include "Fill/FillConcentric.hpp"
+#include "Fill/FillHoneycomb.hpp"
 
 
 #include "slic3r_coverage_planner/PlanPath.h"
@@ -337,6 +338,7 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
         }
         hole_poly.make_clockwise();
 
+        if (intersection(outline_poly, hole_poly).empty()) continue;
         expoly.holes.push_back(hole_poly);
     }
 
@@ -455,54 +457,118 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
             }
         }
 
-        traverse_from_right(contours[0], area_outlines);
-        for (auto &hole: holes) {
-            traverse_from_left(hole, obstacle_outlines);
+        if (!req.skip_area_outline) {
+            traverse_from_right(contours[0], area_outlines);
         }
 
-        for (auto &obstacle_group: obstacle_outlines) {
-            for (auto &poly: obstacle_group) {
-                std::reverse(poly.points.begin(), poly.points.end());
+        if (!req.skip_obstacle_outlines) {
+            for (auto &hole: holes) {
+                traverse_from_left(hole, obstacle_outlines);
+            }
+            for (auto &obstacle_group: obstacle_outlines) {
+                for (auto &poly: obstacle_group) {
+                    std::reverse(poly.points.begin(), poly.points.end());
+                }
             }
         }
     }
 
 
-    ExPolygons expp = union_ex(inner);
+    if (!req.skip_fill) {
+        ExPolygons expp = union_ex(inner);
 
+        // Builds the requested fill for a single sub-region and returns its raw infill
+        // polylines. A fresh Surface is created per call because fill_surface() may mutate
+        // the surface it operates on, so a failed non-linear attempt must not leak state
+        // into the linear fallback below.
+        auto run_fill = [&](uint8_t fill_type, const ExPolygon &poly) -> Slic3r::Polylines {
+            Slic3r::Surface surface(Slic3r::SurfaceType::stBottom, poly);
 
-    // Go through the innermost poly and create the fill path using a Fill object
-    for (auto &poly: expp) {
-        Slic3r::Surface surface(Slic3r::SurfaceType::stBottom, poly);
+            Slic3r::Fill *fill;
+            switch (fill_type) {
+                case slic3r_coverage_planner::PlanPathRequest::FILL_CONCENTRIC:
+                    fill = new Slic3r::FillConcentric();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_CONCENTRIC_CIRCLE:
+                    // Archimedean spiral — the closest slic3r fill to "concentric
+                    // circles" since FillConcentric follows the polygon outline.
+                    fill = new Slic3r::FillArchimedeanChords();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_HILBERT:
+                    fill = new Slic3r::FillHilbertCurve();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_GRID:
+                    fill = new Slic3r::FillGrid();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_HONEYCOMB:
+                    fill = new Slic3r::FillHoneycomb();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_OCTAGRAM:
+                    fill = new Slic3r::FillOctagramSpiral();
+                    break;
+                case slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR:
+                default:
+                    fill = new Slic3r::FillRectilinear();
+                    break;
+            }
+            // link_max_length is intentionally left at 0 (the original code set scale_(1.0)
+            // and then overwrote it with 0). Keep every other member in sync across types so
+            // the linear fallback uses the same parameters as the primary attempt.
+            fill->link_max_length = 0;
+            fill->angle = req.angle;
+            fill->z = scale_(1.0);
+            fill->endpoints_overlap = 0;
+            fill->density = 1.0;
+            fill->dont_connect = false;
+            fill->dont_adjust = true;
+            fill->min_spacing = req.distance;
+            fill->complete = false;
 
+            Slic3r::Polylines lines = fill->fill_surface(surface);
+            delete fill;
+            return lines;
+        };
 
-        Slic3r::Fill *fill;
-        if (req.fill_type == slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR) {
-            fill = new Slic3r::FillRectilinear();
-        } else {
-            fill = new Slic3r::FillConcentric();
-        }
-        fill->link_max_length = scale_(1.0);
-        fill->angle = req.angle;
-        fill->z = scale_(1.0);
-        fill->endpoints_overlap = 0;
-        fill->density = 1.0;
-        fill->dont_connect = false;
-        fill->dont_adjust = false;
-        fill->min_spacing = req.distance;
-        fill->complete = false;
-        fill->link_max_length = 0;
+        // A fill is "usable" only if at least one polyline survives the same resampling the
+        // postprocessing step applies later (>= 2 equally-spaced points). Space-filling
+        // curves (Hilbert / Archimedean / Octagram) can clip to zero or to single dots on
+        // certain area shapes/sizes/angles, which previously left the area with only its
+        // outline.
+        auto has_usable_fill = [](const Slic3r::Polylines &lines) -> bool {
+            for (const auto &line: lines) {
+                Slic3r::Polyline copy = line;
+                copy.remove_duplicate_points();
+                if (copy.equally_spaced_points(scale_(0.1)).size() >= 2) {
+                    return true;
+                }
+            }
+            return false;
+        };
 
-        ROS_INFO_STREAM("Starting Fill. Poly size:" << surface.expolygon.contour.points.size());
+        // Go through the innermost poly and create the fill path using a Fill object
+        for (auto &poly: expp) {
+            ROS_INFO_STREAM("Starting Fill. Poly size:" << poly.contour.points.size());
 
-        Slic3r::Polylines lines = fill->fill_surface(surface);
-        append_to(fill_lines, lines);
-        delete fill;
-        fill = nullptr;
+            Slic3r::Polylines lines = run_fill(req.fill_type, poly);
 
-        ROS_INFO_STREAM("Fill Complete. Polyline count: " << lines.size());
-        for (int i = 0; i < lines.size(); i++) {
-            ROS_INFO_STREAM("Polyline " << i << " has point count: " << lines[i].points.size());
+            // Geometry-dependent fallback: some areas yield no infill for the chosen
+            // space-filling pattern. Retry that sub-region with the robust rectilinear fill
+            // so it always gets mowed instead of leaving only the outline.
+            if (!has_usable_fill(lines) &&
+                req.fill_type != slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR) {
+                ROS_WARN_STREAM("Fill type " << static_cast<int>(req.fill_type)
+                                             << " produced no usable infill for this area; "
+                                                "falling back to FILL_LINEAR.");
+                res.fill_fallback = true;
+                lines = run_fill(slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR, poly);
+            }
+
+            append_to(fill_lines, lines);
+
+            ROS_INFO_STREAM("Fill Complete. Polyline count: " << lines.size());
+            for (int i = 0; i < lines.size(); i++) {
+                ROS_INFO_STREAM("Polyline " << i << " has point count: " << lines[i].points.size());
+            }
         }
     }
 
@@ -573,55 +639,57 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
         }
     }
 
-    for (int i = 0; i < fill_lines.size(); i++) {
-        auto &line = fill_lines[i];
-        slic3r_coverage_planner::Path path;
-        path.is_outline = false;
-        path.path.header = header;
+    if (!req.skip_fill) {
+        for (int i = 0; i < fill_lines.size(); i++) {
+            auto &line = fill_lines[i];
+            slic3r_coverage_planner::Path path;
+            path.is_outline = false;
+            path.path.header = header;
 
-        line.remove_duplicate_points();
+            line.remove_duplicate_points();
 
 
-        auto equally_spaced_points = line.equally_spaced_points(scale_(0.1));
-        if (equally_spaced_points.size() < 2) {
-            ROS_INFO("Skipping single dot");
-            continue;
-        }
-        ROS_INFO_STREAM("Got " << equally_spaced_points.size() << " points");
-
-        Point *lastPoint = nullptr;
-        for (auto &pt: equally_spaced_points) {
-            if (lastPoint == nullptr) {
-                lastPoint = &pt;
+            auto equally_spaced_points = line.equally_spaced_points(scale_(0.1));
+            if (equally_spaced_points.size() < 2) {
+                ROS_INFO("Skipping single dot");
                 continue;
             }
+            ROS_INFO_STREAM("Got " << equally_spaced_points.size() << " points");
 
-            // calculate pose for "lastPoint" pointing to current point
+            Point *lastPoint = nullptr;
+            for (auto &pt: equally_spaced_points) {
+                if (lastPoint == nullptr) {
+                    lastPoint = &pt;
+                    continue;
+                }
 
-            auto dir = pt - *lastPoint;
-            double orientation = atan2(dir.y, dir.x);
-            tf2::Quaternion q(0.0, 0.0, orientation);
+                // calculate pose for "lastPoint" pointing to current point
 
+                auto dir = pt - *lastPoint;
+                double orientation = atan2(dir.y, dir.x);
+                tf2::Quaternion q(0.0, 0.0, orientation);
+
+                geometry_msgs::PoseStamped pose;
+                pose.header = header;
+                pose.pose.orientation = tf2::toMsg(q);
+                pose.pose.position.x = unscale(lastPoint->x);
+                pose.pose.position.y = unscale(lastPoint->y);
+                pose.pose.position.z = 0;
+                path.path.poses.push_back(pose);
+                lastPoint = &pt;
+            }
+
+            // finally, we add the final pose for "lastPoint" with the same orientation as the last pose
             geometry_msgs::PoseStamped pose;
             pose.header = header;
-            pose.pose.orientation = tf2::toMsg(q);
+            pose.pose.orientation = path.path.poses.back().pose.orientation;
             pose.pose.position.x = unscale(lastPoint->x);
             pose.pose.position.y = unscale(lastPoint->y);
             pose.pose.position.z = 0;
             path.path.poses.push_back(pose);
-            lastPoint = &pt;
+
+            res.paths.push_back(path);
         }
-
-        // finally, we add the final pose for "lastPoint" with the same orientation as the last pose
-        geometry_msgs::PoseStamped pose;
-        pose.header = header;
-        pose.pose.orientation = path.path.poses.back().pose.orientation;
-        pose.pose.position.x = unscale(lastPoint->x);
-        pose.pose.position.y = unscale(lastPoint->y);
-        pose.pose.position.z = 0;
-        path.path.poses.push_back(pose);
-
-        res.paths.push_back(path);
     }
 
     if (visualize_plan) {
